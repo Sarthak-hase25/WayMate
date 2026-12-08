@@ -9,12 +9,12 @@ const rideSchema = new mongoose.Schema({
     from: {
         type: String,
         required: [true, 'Please provide pickup location'],
-        trim: true
+        trim: true, maxlength: 100
     },
     to: {
         type: String,
         required: [true, 'Please provide destination'],
-        trim: true
+        trim: true, maxlength: 100
     },
     date: {
         type: Date,
@@ -43,7 +43,7 @@ const rideSchema = new mongoose.Schema({
     vehicleNumber: {
         type: String,
         required: [true, 'Please provide vehicle number'],
-        uppercase: true
+        uppercase: true, trim: true, match: /^[A-Z0-9 -]{3,20}$/
     },
     notes: {
         type: String,
@@ -64,4 +64,7 @@ const rideSchema = new mongoose.Schema({
     }
 });
 
+rideSchema.index({ status: 1, date: 1, time: 1, _id: 1 });
+rideSchema.index({ driver: 1, date: -1 });
+rideSchema.index({ passengers: 1, status: 1, date: 1 });
 module.exports = mongoose.model('Ride', rideSchema);

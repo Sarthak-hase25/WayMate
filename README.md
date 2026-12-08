@@ -1,67 +1,46 @@
-# 🚗 WayMate - Community Transit Network
+# WayMate
 
-A modern web platform for local communities and workplaces to share rides, save costs, and connect. WayMate makes every journey more social and sustainable by connecting people heading in the same direction.
+WayMate lets members of a campus or local community offer rides, find a departure, and book a seat. Drivers and passengers can manage their rides from separate account views.
 
-## ✨ Key Features
+## Features
 
-- **Modern Dashboard**: Track your shared trips and savings in real-time.
-- **Dynamic Search**: Find rides by location, destination, and date.
-- **Instant Booking**: Secure your seat with a single click.
-- **Real-time Sync**: Live updates for available seats and ride counts.
-- **Smart Expiry**: Automated cleanup of past rides to keep listings fresh.
-- **Premium UI**: Responsive design with high-quality dual-tone iconography.
+- Search upcoming rides by pickup, destination, and date. Results are paginated and use India Standard Time.
+- Post rides with a seat limit, a per-seat price, and vehicle details.
+- Book seats with an atomic MongoDB update so concurrent requests cannot overbook a ride.
+- Cancel a ride as its driver or cancel a booking as its passenger. Booked passengers can see a driver’s cancellation in their account.
+- Reveal booking contact information only to the participants who need it.
+- Enable authenticator-app two-step verification and save single-use recovery codes.
 
-## 🛠️ Tech Stack
+## Stack
 
-- **Backend**: Node.js, Express.js
-- **Database**: MongoDB with Mongoose
-- **Frontend**: EJS, Tailwind CSS, Iconify
-- **Authentication**: JWT & Cookie-based sessions
+Express renders React components on the server and serves local CSS. React adds confirmation to cancellation forms in the browser. Forms use same-origin requests and server-issued CSRF tokens. MongoDB stores accounts, rides, and bookings. Redis holds expiring server-side sessions and shared request, password, and MFA rate-limit counters. The browser receives an HttpOnly session cookie. Passwords use scrypt. Eligible legacy bcrypt hashes upgrade after sign-in. Authenticator secrets use AES-256-GCM encryption.
 
-## 🚀 Installation & Setup
+## Run locally
 
-1. **Clone the repository**:
-   ```bash
-   git clone https://github.com/sarthak-hase25/college-ride-share.git
-   cd college-ride-share
+1. Install Node.js 24 and run `npm ci`.
+2. Start MongoDB and Redis. Run `docker compose up -d` if both are provided by this project's Compose file, or use services already running on your machine.
+3. Copy `.env.example` to `.env.local` and set the local connection URLs. Generate two independent values with the following command, using one for each secret field.
+
+   ```sh
+   node -e "console.log(require('node:crypto').randomBytes(32).toString('hex'))"
    ```
+4. Run `npm run build` and `npm start` and visit `http://localhost:3000`.
 
-2. **Install dependencies**:
-   ```bash
-   npm install
-   ```
+Use `npm run dev` for automatic JSX rebuilds and server restarts.
 
-3. **Configure Environment Variables**:
-   Create a `.env` file in the root:
-   ```env
-   PORT=3000
-   MONGO_URI=your_mongodb_connection_string
-   JWT_SECRET=your_jwt_secret
-   ```
+The local server reads `.env.local` before `.env`. Environment variables set in the shell take priority. Restart the development command after editing environment files.
 
-4. **Start the application**:
-   ```bash
-   # For production
-   npm start
+Use `npm test` to check HTTP security controls, React rendering, and account security helpers. Set `TEST_MONGO_URI` and `TEST_REDIS_URL` to dedicated test services to include the database-backed flows. The integration tests create and clean up their own MongoDB database and use a dedicated Redis namespace.
 
-   # For development (with hot reload)
-   npm run dev
-   ```
+## Release requirements
 
-5. **Access the platform**:
-   Open [http://localhost:3000](http://localhost:3000) in your browser.
+- Connect and verify a custom domain over HTTPS, then set `APP_ORIGIN` to its exact HTTPS origin. The Render Blueprint disables automatic deploys.
+- Provision private, authenticated MongoDB and Redis instances with application-scoped credentials. Configure the runtime secrets using the host’s secret settings. Existing sessions will require sign-in after the change. Keep the MFA encryption key stable for enrolled accounts.
+- Review the Privacy Policy and Terms and Conditions with the operator’s identity, privacy contact, retention and deletion process, and applicable jurisdiction before publishing.
+- Verify the site from the custom domain, including the favicon, both legal links, signup, MFA and recovery login, and driver and passenger permissions.
 
-## 📁 Project Structure
+The application uses MongoDB document filters for ownership checks. PostgreSQL row-level security would require a database migration. There are no upload or inbound webhook routes. Payment coordination happens outside WayMate.
 
-```
-├── controllers/    # Business logic & route handlers
-├── models/         # MongoDB/Mongoose schemas
-├── routes/         # Express router definitions
-├── views/          # EJS templates & partials
-├── middleware/     # Auth & validation middleware
-└── server.js       # Main entry point
-```
+## Resume example
 
-## 📜 License
-
-This project is open-source and available under the MIT License.
+Built a full-stack ride-sharing app with React, Express, MongoDB, and Redis. Implemented atomic seat reservations, role-scoped booking and cancellation, Redis-backed sessions and rate limits, and authenticator-app MFA with single-use recovery codes.

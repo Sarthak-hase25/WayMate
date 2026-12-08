@@ -1,259 +1,148 @@
-const Ride = require('../models/ride')
+const { renderPage } = require('../dist/render.cjs');
+const mongoose = require('mongoose');
+const Ride = require('../models/ride');
 
-// Show create ride form
-exports.showCreateRide = (req, res) => {
-    res.render('pages/create-ride', {
-        title: 'Offer a Ride',
-        error: null
-    });
+const clock = new Intl.DateTimeFormat('en-GB', {
+    timeZone: 'Asia/Kolkata', year: 'numeric', month: '2-digit', day: '2-digit',
+    hour: '2-digit', minute: '2-digit', hourCycle: 'h23'
+});
+
+function departureWindow() {
+    const fields = Object.fromEntries(clock.formatToParts().map(part => [part.type, part.value]));
+    const today = new Date(fields.year + '-' + fields.month + '-' + fields.day);
+    return [{ date: { $gt: today } }, { date: today, time: { $gte: fields.hour + ':' + fields.minute } }];
+}
+
+exports.departureWindow = departureWindow;
+
+function isDate(value) {
+    if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
+    const date = new Date(value);
+    return Number.isFinite(date.getTime()) && date.toISOString().slice(0, 10) === value;
+}
+
+function literal(value) {
+    return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+const createPage = (res, error = null) => renderPage(res, 'create-ride', { title: 'Offer a ride', error });
+
+exports.validateId = (req, res, next) => {
+    if (!mongoose.isObjectIdOrHexString(req.params.id)) return res.sendStatus(404);
+    next();
 };
 
-// Create a new ride
+exports.showCreateRide = (req, res) => createPage(res);
+
 exports.createRide = async (req, res) => {
-    try {
-        const { from, to, date, time, seats, price, vehicleType, vehicleNumber, notes } = req.body;
-
-        const ride = await Ride.create({
-            driver: req.session.userId,
-            from,
-            to,
-            date,
-            time,
-            seats,
-            price,
-            vehicleType,
-            vehicleNumber,
-            notes
-        });
-
-        res.redirect('/rides');
-    } catch (error) {
-        res.render('pages/create-ride', {
-            title: 'Offer a Ride',
-            error: error.message
-        });
+    const fields = ['from', 'to', 'date', 'time', 'seats', 'price', 'vehicleType', 'vehicleNumber'];
+    const { from, to, date, time, seats, price, vehicleType, vehicleNumber, notes = '' } = req.body;
+    if (!fields.every(field => typeof req.body[field] === 'string') || typeof notes !== 'string'
+        || !isDate(date) || !/^([01]\d|2[0-3]):[0-5]\d$/.test(time)
+        || !/^[1-6]$/.test(seats) || !/^\d{1,6}(\.\d{1,2})?$/.test(price)) {
+        return createPage(res.status(400), 'Check the departure, seat count, and price.');
     }
+    const [, sameDay] = departureWindow();
+    const departureDate = new Date(date);
+    if (departureDate < sameDay.date || (+departureDate === +sameDay.date && time < sameDay.time.$gte)) {
+        return createPage(res.status(400), 'Choose a departure that has yet to pass. Ride times are in IST.');
+    }
+    try {
+        await Ride.create({
+            driver: req.session.userId, from, to, date, time, seats, price, vehicleType, vehicleNumber, notes
+        });
+    } catch (error) {
+        if (error.name === 'ValidationError') return createPage(res.status(400), 'Check the ride details and field lengths.');
+        throw error;
+    }
+    res.redirect('/rides');
 };
 
-
-
-// Show ride details
 exports.showRideDetails = async (req, res) => {
-    try {
-        const ride = await Ride.findById(req.params.id)
-            .populate('driver', 'name email phone college')
-            .populate('passengers', 'name');
-
-        if (!ride) {
-            return res.redirect('/rides');
-        }
-
-        // Check if expired
-        const now = new Date();
-        const rideDate = new Date(ride.date);
-        const today = new Date(now.getFullYear(), now.getMonth(), now.getDate());
-        const rideDateOnly = new Date(rideDate.getFullYear(), rideDate.getMonth(), rideDate.getDate());
-        const currentTime = now.getHours().toString().padStart(2, '0') + ':' + now.getMinutes().toString().padStart(2, '0');
-        
-        const isExpired = rideDateOnly < today || (rideDateOnly.getTime() === today.getTime() && ride.time < currentTime);
-
-        res.render('pages/ride-details', {
-            title: 'Ride Details',
-            ride,
-            isExpired
-        });
-    } catch (error) {
-        res.redirect('/rides');
-    }
+    const ride = await Ride.findById(req.params.id)
+        .select('-vehicleNumber')
+        .populate('driver', 'name college')
+        .lean();
+    if (!ride?.driver) return res.sendStatus(404);
+    const owner = String(ride.driver._id) === req.session.userId;
+    const booked = ride.passengers.some(id => String(id) === req.session.userId);
+    if (ride.status !== 'active' && !owner && !booked) return res.sendStatus(404);
+    const [, sameDay] = departureWindow();
+    const expired = ride.date < sameDay.date || (+ride.date === +sameDay.date && ride.time < sameDay.time.$gte);
+    const details = ride.status === 'active' && (owner || booked)
+        ? await Ride.findOne({
+            _id: ride._id, status: 'active',
+            ...(owner ? { driver: req.session.userId } : { passengers: req.session.userId })
+        }).select('vehicleNumber driver').populate('driver', 'email phone').lean()
+        : null;
+    renderPage(res, 'ride-details', { title: 'Ride details', ride, owner, booked, expired, details });
 };
 
-// Book a ride
 exports.bookRide = async (req, res) => {
-    try {
-        const ride = await Ride.findById(req.params.id);
-
-        if (!ride) {
-            return res.redirect('/rides');
-        }
-
-        // Check if ride has expired
-        const now = new Date();
-        const rideDate = new Date(ride.date);
-        const today = new Date(now.getFullYear(), now.getMonth(), now.getDate());
-        const rideDateOnly = new Date(rideDate.getFullYear(), rideDate.getMonth(), rideDate.getDate());
-        const currentTime = now.getHours().toString().padStart(2, '0') + ':' + now.getMinutes().toString().padStart(2, '0');
-
-        if (rideDateOnly < today || (rideDateOnly.getTime() === today.getTime() && ride.time < currentTime)) {
-            return res.redirect('/rides');
-        }
-
-        // Check if user is the driver
-        if (ride.driver.toString() === req.session.userId) {
-            return res.redirect(`/rides/${ride._id}`);
-        }
-
-        // Check if already booked
-        if (ride.passengers.includes(req.session.userId)) {
-            return res.redirect(`/rides/${ride._id}`);
-        }
-
-        // Check if seats available
-        if (ride.passengers.length >= ride.seats) {
-            return res.redirect(`/rides/${ride._id}`);
-        }
-
-        // Add passenger
-        ride.passengers.push(req.session.userId);
-        await ride.save();
-
-        res.redirect(`/rides/${ride._id}`);
-    } catch (error) {
-        res.redirect('/rides');
-    }
+    const userId = req.session.userId;
+    const ride = await Ride.findOneAndUpdate({
+        _id: req.params.id,
+        status: 'active',
+        driver: { $ne: userId },
+        passengers: { $ne: userId },
+        $or: departureWindow(),
+        $expr: { $lt: [{ $size: '$passengers' }, '$seats'] }
+    }, { $addToSet: { passengers: userId } });
+    if (!ride) return res.status(409).send('This seat is unavailable. Return to your bookings or look for another ride.');
+    res.redirect('/rides/' + ride.id);
 };
 
-// Show user's offered rides
+function addDepartureStatus(ride) {
+    const [, sameDay] = departureWindow();
+    const departed = ride.date < sameDay.date || (+ride.date === +sameDay.date && ride.time < sameDay.time.$gte);
+    return { ...ride.toObject({ virtuals: true }), departed };
+}
+
 exports.myRides = async (req, res) => {
-    try {
-        const rides = await Ride.find({ driver: req.session.userId })
-            .populate('passengers', 'name email phone')
-            .sort({ date: -1 });
-
-        res.render('pages/my-rides', {
-            title: 'My Rides',
-            rides
-        });
-    } catch (error) {
-        res.render('pages/my-rides', {
-            title: 'My Rides',
-            rides: [],
-            error: error.message
-        });
-    }
+    const rides = await Ride.find({ driver: req.session.userId })
+        .populate('passengers', 'name phone')
+        .sort({ date: -1 });
+    renderPage(res, 'my-rides', { title: 'My rides', rides: rides.map(addDepartureStatus) });
 };
 
-// Show user's bookings
 exports.myBookings = async (req, res) => {
-    try {
-        const rides = await Ride.find({ 
-            passengers: req.session.userId,
-            status: 'active'
-        })
-            .populate('driver', 'name email phone college')
-            .sort({ date: 1 });
-
-        res.render('pages/my-bookings', {
-            title: 'My Bookings',
-            rides
-        });
-    } catch (error) {
-        res.render('pages/my-bookings', {
-            title: 'My Bookings',
-            rides: [],
-            error: error.message
-        });
-    }
+    const rides = await Ride.find({ passengers: req.session.userId })
+        .select('from to date time price status')
+        .sort({ date: 1 });
+    renderPage(res, 'my-bookings', { title: 'My bookings', rides: rides.map(addDepartureStatus) });
 };
 
-// Cancel a ride (driver only)
 exports.cancelRide = async (req, res) => {
-    try {
-        const ride = await Ride.findById(req.params.id);
-
-        if (!ride) {
-            return res.redirect('/rides/my-rides');
-        }
-
-        // Check if user is the driver
-        if (ride.driver.toString() !== req.session.userId) {
-            return res.redirect('/rides/my-rides');
-        }
-
-        ride.status = 'cancelled';
-        await ride.save();
-
-        res.redirect('/rides/my-rides');
-    } catch (error) {
-        res.redirect('/rides/my-rides');
-    }
+    const result = await Ride.updateOne({ _id: req.params.id, driver: req.session.userId, status: 'active', $or: departureWindow() },
+        { $set: { status: 'cancelled' } });
+    if (!result.matchedCount) return res.sendStatus(404);
+    res.redirect('/rides/my-rides');
 };
 
-// Cancel a booking (passenger)
 exports.cancelBooking = async (req, res) => {
-    try {
-        const ride = await Ride.findById(req.params.id);
-
-        if (!ride) {
-            return res.redirect('/rides/my-bookings');
-        }
-
-        // Remove passenger from ride
-        ride.passengers = ride.passengers.filter(
-            p => p.toString() !== req.session.userId
-        );
-        await ride.save();
-
-        res.redirect('/rides/my-bookings');
-    } catch (error) {
-        res.redirect('/rides/my-bookings');
-    }
+    const result = await Ride.updateOne({ _id: req.params.id, passengers: req.session.userId, status: 'active', $or: departureWindow() },
+        { $pull: { passengers: req.session.userId } });
+    if (!result.matchedCount) return res.sendStatus(404);
+    res.redirect('/rides/my-bookings');
 };
 
-// List all active rides with search and filter
 exports.listRides = async (req, res) => {
-    try {
-        const { from, to, date } = req.query;
-        
-        const now = new Date();
-        const today = new Date(now.getFullYear(), now.getMonth(), now.getDate());
-        const currentTime = now.getHours().toString().padStart(2, '0') + ':' + now.getMinutes().toString().padStart(2, '0');
-
-        // Build query
-        let query = { 
-            status: 'active',
-            $or: [
-                { date: { $gt: today } },
-                { date: today, time: { $gte: currentTime } }
-            ]
-        };
-        
-        if (from) {
-            query.from = { $regex: from, $options: 'i' }; // Case-insensitive search
-        }
-        
-        if (to) {
-            query.to = { $regex: to, $options: 'i' };
-        }
-        
-        if (date) {
-            const searchDate = new Date(date);
-            const searchDateOnly = new Date(searchDate.getFullYear(), searchDate.getMonth(), searchDate.getDate());
-            
-            // Remove the default $or and apply specific date filter
-            delete query.$or;
-            query.date = searchDateOnly;
-
-            // If searching for today, also filter by time
-            if (searchDateOnly.getTime() === today.getTime()) {
-                query.time = { $gte: currentTime };
-            }
-        }
-        
-        const rides = await Ride.find(query)
-            .populate('driver', 'name college phone')
-            .sort({ date: 1, time: 1 });
-
-        res.render('pages/rides', {
-            title: 'Find Rides',
-            rides,
-            filters: { from, to, date }
-        });
-    } catch (error) {
-        res.render('pages/rides', {
-            title: 'Find Rides',
-            rides: [],
-            filters: {},
-            error: error.message
+    const { from = '', to = '', date = '', page = '1' } = req.query;
+    if (![from, to].every(value => typeof value === 'string' && value.length <= 100)
+        || !(date === '' || isDate(date)) || typeof page !== 'string' || !/^[1-9]\d{0,2}$/.test(page)) {
+        return renderPage(res.status(400), 'rides', {
+            title: 'Find rides', rides: [], filters: {}, page: 1, hasNext: false, error: 'Check the search filters.'
         });
     }
+    const query = { status: 'active', $or: departureWindow() };
+    if (from.trim()) query.from = { $regex: literal(from.trim()), $options: 'i' };
+    if (to.trim()) query.to = { $regex: literal(to.trim()), $options: 'i' };
+    if (date) query.date = new Date(date);
+    const pageSize = 12;
+    const rides = await Ride.find(query).select('-vehicleNumber').populate('driver', 'name college')
+        .sort({ date: 1, time: 1, _id: 1 }).skip((Number(page) - 1) * pageSize).limit(pageSize + 1);
+    renderPage(res, 'rides', {
+        title: 'Find rides', rides: rides.slice(0, pageSize), filters: { from, to, date },
+        page: Number(page), hasNext: Number(page) < 999 && rides.length > pageSize
+    });
 };

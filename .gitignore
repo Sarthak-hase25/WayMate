@@ -1,9 +1,10 @@
 # Dependencies
 node_modules/
-package-lock.json
+dist/
 
 # Environment variables (VERY IMPORTANT - NEVER COMMIT THIS!)
 .env
+.env.local
 
 # Logs
 *.log

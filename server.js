@@ -1,190 +1,135 @@
+const { renderPage } = require('./dist/render.cjs');
+const { once } = require('node:events');
+const path = require('node:path');
 const express = require('express');
-const mongoose = require('mongoose');
 const session = require('express-session');
-const methodOverride = require('method-override');
-const dotenv = require('dotenv');
-const path = require('path');
-const User = require('./models/User');
-const Ride = require('./models/ride');
+const mongoose = require('mongoose');
+const { createClient } = require('redis');
 
+const { securityHeaders, csrf, rateLimit } = require('./middleware/security');
 
-// Load environment variables
-dotenv.config();
+const envPath = path.join(__dirname, '.env');
+require('dotenv').config({
+    path: process.env.NODE_ENV === 'production' ? envPath : [path.join(__dirname, '.env.local'), envPath],
+    quiet: true
+});
 
-const app = express();
+class StartupError extends Error {}
 
-// LiveReload for development
-if (process.env.NODE_ENV !== 'production') {
-    const livereload = require("livereload");
-    const connectLiveReload = require("connect-livereload");
-    
-    const liveReloadServer = livereload.createServer();
-    liveReloadServer.watch(path.join(__dirname, 'public'));
-    liveReloadServer.watch(path.join(__dirname, 'views'));
-    
-    liveReloadServer.server.once("connection", () => {
-        setTimeout(() => {
-            liveReloadServer.refresh("/");
-        }, 100);
+async function createApp(redis, { origin, secret, production, redisPrefix = 'waymate:' }) {
+    const { RedisStore } = await import('connect-redis');
+    const app = express();
+    const cookieName = production ? '__Host-waymate' : 'waymate';
+    app.disable('x-powered-by');
+    if (production) app.set('trust proxy', 1);
+    app.locals.cookieName = cookieName;
+    app.use(securityHeaders(production));
+    if (production) app.use((req, res, next) => {
+        if (req.path !== '/health' && req.get('host') !== new URL(origin).host) return res.sendStatus(421);
+        next();
     });
-    
-    app.use(connectLiveReload());
+    app.use((req, res, next) => {
+        if (decodeURIComponent(req.path).toLowerCase().endsWith('.map')) return res.sendStatus(404);
+        next();
+    });
+    app.use(express.static(path.join(__dirname, 'public'), { dotfiles: 'deny' }));
+    app.get('/assets/cancellation.js', (req, res) => res.sendFile(path.join(__dirname, 'dist', 'cancellation.js')));
+    app.get('/health', (req, res) => res.sendStatus(
+        redis.isReady && mongoose.connection.readyState === 1 ? 200 : 503
+    ));
+    app.use(rateLimit(redis, redisPrefix + 'requests', 240, 60));
+    app.use(express.urlencoded({ extended: false, limit: '16kb', parameterLimit: 30 }));
+    app.use(session({
+        name: cookieName,
+        secret,
+        resave: false,
+        saveUninitialized: false,
+        store: new RedisStore({ client: redis, prefix: redisPrefix + 'session:' }),
+        cookie: { httpOnly: true, sameSite: 'lax', secure: production, maxAge: 86400000 }
+    }));
+    app.use(csrf(origin));
+    app.use((req, res, next) => {
+        res.set('Cache-Control', 'no-store');
+        res.locals.user = req.session.userId
+            ? { id: req.session.userId, name: req.session.userName }
+            : null;
+        next();
+    });
+    app.get('/', (req, res) => renderPage(res, 'home', { title: 'Share a local ride' }));
+    app.get('/privacy', (req, res) => renderPage(res, 'privacy', { title: 'Privacy Policy' }));
+    app.get('/terms', (req, res) => renderPage(res, 'terms', { title: 'Terms and Conditions' }));
+    app.use('/', require('./routes/authRoutes')(redis, redisPrefix));
+    app.use('/rides', require('./routes/rideRoutes'));
+    app.use('/profile', require('./routes/profileRoutes')(redis, redisPrefix));
+    app.use((req, res) => renderPage(res.status(404), '404', { title: 'Page not found' }));
+    app.use((err, req, res, next) => {
+        if (res.headersSent) return next(err);
+        if (err instanceof URIError || err.status === 400) return res.sendStatus(400);
+        if (err.status === 413) return res.sendStatus(413);
+        console.error('WayMate request failed');
+        res.status(503).send('Service temporarily unavailable. Please try again later.');
+    });
+    return app;
 }
 
-// Middleware
-app.use(express.json());
-app.use(express.urlencoded({ extended: true }));
-app.use(methodOverride('_method'));
-app.use(express.static(path.join(__dirname, 'public')));
-
-const MongoStore = require('connect-mongo');
-
-// Session configuration
-app.use(session({
-    secret: process.env.SESSION_SECRET || 'your-secret-key',
-    resave: false,
-    saveUninitialized: false,
-    store: (MongoStore.create || MongoStore.MongoStore.create)({
-        mongoUrl: process.env.MONGO_URI,
-        ttl: 14 * 24 * 60 * 60 // 14 days
-    }),
-    cookie: { 
-        maxAge: 24 * 60 * 60 * 1000, // 24 hours
-        secure: process.env.NODE_ENV === 'production'
+async function start() {
+    const { APP_ORIGIN, MONGO_URI, REDIS_URL, SESSION_SECRET, MFA_ENCRYPTION_KEY } = process.env;
+    const production = process.env.NODE_ENV === 'production';
+    const origin = URL.parse(APP_ORIGIN || '');
+    const validKey = (key) => /^[a-f0-9]{64}$/i.test(key || '') && !/^([a-f0-9])\1{63}$/i.test(key);
+    if (!origin || origin.origin !== APP_ORIGIN || !['http:', 'https:'].includes(origin.protocol)) {
+        throw new StartupError('Set APP_ORIGIN to the site origin, for example http://localhost:3000.');
     }
-}));
-
-// Make user available in all templates
-app.use((req, res, next) => {
-    res.locals.user = req.session.userId ? {
-        id: req.session.userId,
-        name: req.session.userName
-    } : null;
-    next();
-});
-
-// Set EJS as view engine
-app.set('view engine', 'ejs');
-app.set('views', path.join(__dirname, 'views'));
-
-// MongoDB Connection
-mongoose.connect(process.env.MONGO_URI)
-    .then(() => console.log('MongoDB Connected Successfully'))
-    .catch(err => console.log('MongoDB Connection Error:', err));
-
-// Routes
-const authRoutes = require('./routes/authRoutes');
-const rideRoutes = require('./routes/rideRoutes');
-const profileRoutes = require('./routes/profileRoutes');
-
-app.get('/', async (req, res) => {
-    try {
-        const totalUsers = await User.countDocuments();
-        const totalRides = await Ride.countDocuments();
-        const allRides = await Ride.find();
-        let totalMoneySaved = 0;
-        allRides.forEach(ride => {
-            totalMoneySaved += ride.price * (ride.passengers ? ride.passengers.length : 0);
-        });
-
-        res.render('pages/home', { 
-            title: 'WayMate - Smart Ride Sharing',
-            stats: {
-                totalUsers,
-                totalRides,
-                totalMoneySaved
-            }
-        });
-    } catch (error) {
-        res.render('pages/home', { 
-            title: 'WayMate - Smart Ride Sharing',
-            stats: { totalUsers: 0, totalRides: 0, totalMoneySaved: 0 }
-        });
+    if (production && (origin.protocol !== 'https:' || origin.hostname.endsWith('.onrender.com'))) {
+        throw new StartupError('Production APP_ORIGIN must use the custom HTTPS domain.');
     }
-});
-
-// API for user dashboard stats
-app.get('/api/user-stats', async (req, res) => {
-    if (!req.session.userId) {
-        return res.status(401).json({ error: 'Unauthorized' });
+    if (!MONGO_URI) throw new StartupError('Set MONGO_URI to the MongoDB connection URL.');
+    if (!['redis:', 'rediss:'].includes(URL.parse(REDIS_URL || '')?.protocol)) {
+        throw new StartupError('Set REDIS_URL to a Redis connection URL, for example redis://127.0.0.1:6379.');
     }
-    try {
-        const offeredRides = await Ride.countDocuments({ driver: req.session.userId });
-        const bookedRides = await Ride.countDocuments({ passengers: req.session.userId });
-        
-        const bookings = await Ride.find({ passengers: req.session.userId });
-        let totalSaved = 0;
-        bookings.forEach(ride => totalSaved += ride.price);
-
-        res.json({
-            offeredRides,
-            bookedRides,
-            totalSaved
-        });
-    } catch (err) {
-        res.status(500).json({ error: 'Failed to fetch user stats' });
+    if (!validKey(SESSION_SECRET) || !validKey(MFA_ENCRYPTION_KEY)
+        || SESSION_SECRET.toLowerCase() === MFA_ENCRYPTION_KEY.toLowerCase()) {
+        throw new StartupError('Set SESSION_SECRET and MFA_ENCRYPTION_KEY to separate random 64-character hex values.');
     }
-});
-app.get('/api/stats', async (req, res) => {
-    try {
-        const totalUsers = await User.countDocuments();
-        const totalRides = await Ride.countDocuments();
-        const allRides = await Ride.find();
-        let totalMoneySaved = 0;
-        allRides.forEach(ride => {
-            totalMoneySaved += ride.price * (ride.passengers ? ride.passengers.length : 0);
-        });
 
-        res.json({
-            totalUsers,
-            totalRides,
-            totalMoneySaved
-        });
-    } catch (err) {
-        res.status(500).json({ error: 'Failed to fetch stats' });
+    const redis = createClient({
+        url: REDIS_URL,
+        disableOfflineQueue: true,
+        socket: { connectTimeout: 5000, reconnectStrategy: (retries) => retries < 8 ? 500 : false }
+    });
+    let ready = false;
+    redis.on('error', () => {
+        if (ready) console.error('Redis connection error');
+    });
+    await Promise.all([
+        mongoose.connect(MONGO_URI, { serverSelectionTimeoutMS: 8000 })
+            .catch(() => { throw new StartupError('Could not connect to MongoDB. Check MONGO_URI and start the MongoDB service.'); }),
+        redis.connect()
+            .catch(() => { throw new StartupError('Could not connect to Redis. Check REDIS_URL and start the Redis service.'); })
+    ]);
+    await require('./models/User').init()
+        .catch(() => { throw new StartupError('Could not initialize the MongoDB user collection and indexes.'); });
+    const app = await createApp(redis, { origin: APP_ORIGIN, secret: SESSION_SECRET, production });
+    const port = Number(process.env.PORT || 3000);
+    if (!Number.isInteger(port) || port < 1 || port > 65535) {
+        throw new StartupError('Set PORT to a number between 1 and 65535.');
     }
-});
-
-app.use('/', authRoutes);
-app.use('/rides', rideRoutes);
-app.use('/profile', profileRoutes);
-
-app.get("/keep-alive",(req,res)=>{
-    res.send("Keep Alive");
-});
-
-// Robust Keep-Alive (only if not in local development)
-if (process.env.NODE_ENV === 'production' || process.env.RENDER) {
-    setInterval(()=>{
-        const url = process.env.PING_URL || "https://ride-sharing-platform-fljk.onrender.com/keep-alive";
-        if (typeof fetch === 'function') {
-            fetch(url)
-                .then(() => console.log("Pinged self to stay awake"))
-                .catch((err)=> console.error("Ping failed", err));
-        } else {
-            const https = require('https');
-            https.get(url, (res) => {
-                console.log("Pinged self to stay awake - status:", res.statusCode);
-            }).on('error', (err) => {
-                console.error("Ping failed", err);
-            });
-        }
-    }, 5 * 60 * 1000);
+    const listenHost = production ? undefined : 'localhost';
+    const server = app.listen(port, listenHost);
+    await once(server, 'listening').catch(error => {
+        if (error.code === 'EADDRINUSE') throw new StartupError('PORT is already in use. Stop the other process or set a different PORT.');
+        throw error;
+    });
+    ready = true;
+    console.log(production ? 'WayMate is ready' : 'WayMate is ready at ' + origin.origin);
 }
 
-// 404 Handler
-app.use((req, res) => {
-    res.status(404).render('pages/404', { title: '404 - Not Found' });
-});
+if (require.main === module) {
+    start().catch(error => {
+        const detail = error instanceof StartupError ? ' ' + error.message : '';
+        console.error('WayMate could not start.' + detail);
+        process.exit(1);
+    });
+}
 
-// Global Error Handler
-app.use((err, req, res, next) => {
-    console.error(err.stack);
-    res.status(500).send('Something broke! Please try again later.');
-});
-
-// Start Server
-const PORT = process.env.PORT || 3000;
-app.listen(PORT, () => {
-    console.log(`Server running on http://localhost:${PORT}`);
-});
+module.exports = { createApp };

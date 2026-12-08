@@ -5,6 +5,7 @@ const { isAuthenticated } = require('../middleware/auth');
 
 // All routes require authentication
 router.use(isAuthenticated);
+router.param('id', rideController.validateId);
 
 // Create ride
 router.get('/create', rideController.showCreateRide);
