@@ -37,11 +37,10 @@ Use `npm test` to check HTTP security controls, React rendering, and account sec
 ## Release requirements
 
 - For an existing Render web service, set the build command to `npm ci --omit=dev` and the start command to `npm start`. The repository's install hook also builds the bundles when the service uses `npm install`.
-- Connect and verify a custom domain over HTTPS, then set `APP_ORIGIN` to its exact HTTPS origin. The Render Blueprint disables automatic deploys.
-- In the existing Render web service, add `APP_ORIGIN` under **Environment**. Use a value like `https://rides.example.com` without a path or trailing slash. Choose **Save only** to record the setting while the release is on hold.
+- Use the existing Render web service at `https://ride-sharing-platform-fljk.onrender.com`. On Render, WayMate uses the service's `RENDER_EXTERNAL_URL` when `APP_ORIGIN` is unset. If you set `APP_ORIGIN` under **Environment**, use the exact HTTPS origin without a path or trailing slash. The Render Blueprint disables automatic deploys.
 - Provision private, authenticated MongoDB and Redis instances with application-scoped credentials. Configure the runtime secrets using the host’s secret settings. Existing sessions will require sign-in after the change. Keep the MFA encryption key stable for enrolled accounts.
 - Review the Privacy Policy and Terms and Conditions with the operator’s identity, privacy contact, retention and deletion process, and applicable jurisdiction before publishing.
-- Verify the site from the custom domain, including the favicon, both legal links, signup, MFA and recovery login, and driver and passenger permissions.
+- Verify the site from its HTTPS URL, including the favicon, both legal links, signup, MFA and recovery login, and driver and passenger permissions.
 
 The application uses MongoDB document filters for ownership checks. PostgreSQL row-level security would require a database migration. There are no upload or inbound webhook routes. Payment coordination happens outside WayMate.
 

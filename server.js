@@ -73,18 +73,19 @@ async function createApp(redis, { origin, secret, production, redisPrefix = 'way
 }
 
 async function start() {
-    const { APP_ORIGIN, MONGO_URI, REDIS_URL, SESSION_SECRET, MFA_ENCRYPTION_KEY } = process.env;
+    const { APP_ORIGIN, MONGO_URI, REDIS_URL, SESSION_SECRET, MFA_ENCRYPTION_KEY, RENDER, RENDER_EXTERNAL_URL } = process.env;
     const production = process.env.NODE_ENV === 'production';
-    const origin = URL.parse(APP_ORIGIN || '');
+    const configuredOrigin = APP_ORIGIN || (production && RENDER === 'true' ? RENDER_EXTERNAL_URL : '');
+    const origin = URL.parse(configuredOrigin || '');
     const validKey = (key) => /^[a-f0-9]{64}$/i.test(key || '') && !/^([a-f0-9])\1{63}$/i.test(key);
-    if (!origin || origin.origin !== APP_ORIGIN || !['http:', 'https:'].includes(origin.protocol)) {
+    if (!origin || origin.origin !== configuredOrigin || !['http:', 'https:'].includes(origin.protocol)) {
         const hint = production
-            ? 'Set APP_ORIGIN to your verified custom HTTPS origin, for example https://rides.example.com.'
+            ? 'Set APP_ORIGIN to your public HTTPS origin.'
             : 'Set APP_ORIGIN to the site origin, for example http://localhost:3000.';
         throw new StartupError(hint + ' Use the origin without a path or trailing slash.');
     }
-    if (production && (origin.protocol !== 'https:' || origin.hostname.endsWith('.onrender.com'))) {
-        throw new StartupError('Production APP_ORIGIN must use the custom HTTPS domain.');
+    if (production && origin.protocol !== 'https:') {
+        throw new StartupError('Production must use an HTTPS origin.');
     }
     if (!MONGO_URI) throw new StartupError('Set MONGO_URI to the MongoDB connection URL.');
     if (!['redis:', 'rediss:'].includes(URL.parse(REDIS_URL || '')?.protocol)) {
@@ -112,7 +113,7 @@ async function start() {
     ]);
     await require('./models/User').init()
         .catch(() => { throw new StartupError('Could not initialize the MongoDB user collection and indexes.'); });
-    const app = await createApp(redis, { origin: APP_ORIGIN, secret: SESSION_SECRET, production });
+    const app = await createApp(redis, { origin: origin.origin, secret: SESSION_SECRET, production });
     const port = Number(process.env.PORT || 3000);
     if (!Number.isInteger(port) || port < 1 || port > 65535) {
         throw new StartupError('Set PORT to a number between 1 and 65535.');
