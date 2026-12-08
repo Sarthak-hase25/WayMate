@@ -78,7 +78,10 @@ async function start() {
     const origin = URL.parse(APP_ORIGIN || '');
     const validKey = (key) => /^[a-f0-9]{64}$/i.test(key || '') && !/^([a-f0-9])\1{63}$/i.test(key);
     if (!origin || origin.origin !== APP_ORIGIN || !['http:', 'https:'].includes(origin.protocol)) {
-        throw new StartupError('Set APP_ORIGIN to the site origin, for example http://localhost:3000.');
+        const hint = production
+            ? 'Set APP_ORIGIN to your verified custom HTTPS origin, for example https://rides.example.com.'
+            : 'Set APP_ORIGIN to the site origin, for example http://localhost:3000.';
+        throw new StartupError(hint + ' Use the origin without a path or trailing slash.');
     }
     if (production && (origin.protocol !== 'https:' || origin.hostname.endsWith('.onrender.com'))) {
         throw new StartupError('Production APP_ORIGIN must use the custom HTTPS domain.');
